@@ -21,6 +21,8 @@ collides with either, so NetworkManager never mistakes it for one of its own rou
 import ipaddress
 import json
 import logging
+import os
+import tempfile
 import signal
 import subprocess
 import sys
@@ -29,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 PROTO = 197
 OPTIONS_FILE = "/data/options.json"
+JOURNAL_FILE = "/data/route_guard_state.json"
 DEFAULTS = {
     "prefixes": [],
     "probe_interval": 5,
@@ -45,10 +48,23 @@ class Hop:
     """Health of one next hop, switching only after a sustained contrary result."""
 
     def __init__(self):
-        self.healthy = True
+        self.healthy = None  # Unknown until probed; never presume a usable next hop.
         self.contrary_since = None
 
     def update(self, ok, now, dead_after, healthy_after):
+        if ok is None:
+            self.contrary_since = None
+            return False
+        if self.healthy is None:
+            if ok:
+                self.healthy, self.contrary_since = True, None
+                return True
+            if self.contrary_since is None:
+                self.contrary_since = now
+            if now - self.contrary_since >= dead_after:
+                self.healthy, self.contrary_since = False, None
+                return True
+            return False
         if ok == self.healthy:
             self.contrary_since = None
             return False
@@ -99,6 +115,9 @@ def read_routes(filters):
         key, metric, hops = str(net), route.get("metric", 0), hops_of(route)
         protocol = str(route.get("protocol", "boot"))
         if protocol == str(PROTO):
+            # Never claim protocol-197 routes outside the configured scope.
+            if filters and not any(net.subnet_of(f) for f in filters):
+                continue
             own.setdefault(key, []).append({"metric": metric, "hops": hops})
             continue
         taken.setdefault(key, set()).add(metric)
@@ -138,11 +157,109 @@ def route_args(dst, route):
     return args
 
 
+
+def route_record(route):
+    if route is None:
+        return None
+    return {"metric": route["metric"], "hops": [list(h) for h in route["hops"]]}
+
+
+def decode_record(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"metric", "hops"}:
+        raise ValueError("Invalid route record")
+    if type(value["metric"]) is not int or not 0 <= value["metric"] <= 4294967295:
+        raise ValueError("Invalid metric")
+    hops = value["hops"]
+    if not isinstance(hops, list) or not hops:
+        raise ValueError("Invalid next hops")
+    clean = []
+    for hop in hops:
+        if not isinstance(hop, list) or len(hop) != 2 or not all(isinstance(x, str) for x in hop):
+            raise ValueError("Invalid next hop")
+        gw, dev = hop
+        if not ipaddress.IPv6Address(gw).is_link_local or not dev or not dev.replace("_", "").replace("-", "").replace(".", "").isalnum():
+            raise ValueError("Invalid gateway or interface")
+        clean.append((gw, dev))
+    if len(set(clean)) != len(clean):
+        raise ValueError("Duplicate next hop")
+    return {"metric": value["metric"], "hops": tuple(sorted(clean))}
+
+
+class OwnershipJournal:
+    """One write-ahead record per destination; kernel remains routing authority."""
+    def __init__(self, path, filters):
+        self.path = path
+        self.filters = filters
+        self.entries = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("entries"), dict):
+                raise ValueError("Invalid journal schema")
+            for dst, entry in data["entries"].items():
+                self.validate_dst(dst)
+                if not isinstance(entry, dict) or set(entry) != {"state", "before", "after"} or entry["state"] not in ("pending", "installed"):
+                    raise ValueError("Invalid journal entry")
+                before, after = decode_record(entry["before"]), decode_record(entry["after"])
+                if entry["state"] == "installed" and (before is not None or after is None):
+                    raise ValueError("Invalid committed journal entry")
+                if before is None and after is None:
+                    raise ValueError("Empty journal transition")
+                self.entries[dst] = {"state": entry["state"], "before": before, "after": after}
+
+    def validate_dst(self, dst):
+        net = ipaddress.IPv6Network(dst, strict=True)
+        if not self.filters or not any(net == f for f in self.filters):
+            raise ValueError("Journal destination not explicitly configured: " + dst)
+
+    def persist(self):
+        directory = os.path.dirname(self.path) or "."
+        os.makedirs(directory, exist_ok=True)
+        data = {"version": 1, "entries": {dst: {"state": e["state"],
+                "before": route_record(e["before"]), "after": route_record(e["after"])}
+                for dst, e in self.entries.items()}}
+        fd, temp = tempfile.mkstemp(prefix=".route_guard_", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, self.path)
+            dirfd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+
+    def set(self, dst, state, before, after):
+        self.validate_dst(dst)
+        if state == "installed":
+            before = None
+        self.entries[dst] = {"state": state, "before": before, "after": after}
+        self.persist()
+
+    def remove(self, dst):
+        self.entries.pop(dst, None)
+        self.persist()
+
+    def owned(self, dst):
+        e = self.entries.get(dst)
+        return e["after"] if e and e["state"] == "installed" else None
+
 class Guard:
-    def __init__(self, options):
+    def __init__(self, options, journal_path=JOURNAL_FILE):
         self.opt = options
         self.filters = [ipaddress.IPv6Network(p, strict=False) for p in options["prefixes"]]
         self.dry_run = options["dry_run"]
+        if not self.dry_run and not self.filters:
+            raise ValueError("Active mode requires explicit prefixes")
+        self.journal = None if self.dry_run else OwnershipJournal(journal_path, self.filters)
         self.hops = {}
         self.watched = {}
         self.simulated = {}  # own routes in dry-run mode, dst -> list of routes
@@ -153,25 +270,105 @@ class Guard:
     def own_routes(self, kernel_own):
         return self.simulated if self.dry_run else kernel_own
 
+    def kernel_state(self, dst):
+        _, own, _ = read_routes(self.filters)
+        routes = own.get(dst, [])
+        if len(routes) > 1:
+            raise RuntimeError(f"Ambiguous protocol-{PROTO} routes for {dst}: {routes}")
+        return routes[0] if routes else None
+
+    def recover(self):
+        if self.dry_run:
+            return
+        for dst, entry in list(self.journal.entries.items()):
+            actual = self.kernel_state(dst)
+            before, after = entry["before"], entry["after"]
+            if entry["state"] == "pending":
+                if actual == after:
+                    if after is None:
+                        self.journal.remove(dst)
+                    else:
+                        self.journal.set(dst, "installed", None, after)
+                    log.warning("Recovered completed pending route operation for %s", dst)
+                elif actual == before:
+                    if before is None:
+                        self.journal.remove(dst)
+                    else:
+                        self.journal.set(dst, "installed", None, before)
+                    log.warning("Recovered unexecuted pending route operation for %s", dst)
+                elif actual is None:
+                    # A reboot may discard kernel routes while /data persists.
+                    # There is no route to claim or delete; rediscover normally.
+                    self.journal.remove(dst)
+                    log.warning("Cleared pending journal after kernel route disappeared for %s", dst)
+                else:
+                    raise RuntimeError(f"Unresolved journal/kernel conflict for {dst}: {actual}")
+            elif actual is None:
+                self.journal.remove(dst)
+                log.warning("Cleared stale committed journal after kernel route disappeared for %s", dst)
+            elif actual != after:
+                raise RuntimeError(f"Committed journal/kernel mismatch for {dst}: {actual}")
+
+    def mutate(self, dst, before, after, action):
+        if self.dry_run:
+            return
+        self.journal.validate_dst(dst)
+        if any(r is not None and decode_record(route_record(r)) != r for r in (before, after)):
+            raise ValueError("Noncanonical route identity")
+        if self.kernel_state(dst) != before:
+            raise RuntimeError(f"Preflight route mismatch for {dst}")
+        recorded = self.journal.owned(dst)
+        if before is not None and recorded != before:
+            raise RuntimeError(f"Route not owned by journal for {dst}")
+        if before is None and dst in self.journal.entries:
+            raise RuntimeError(f"Unexpected journal entry for {dst}")
+        _, _, taken = read_routes(self.filters)
+        if after is not None and after["metric"] in taken.get(dst, set()):
+            raise RuntimeError(f"Metric conflict for {dst}")
+        self.journal.set(dst, "pending", before, after)
+        if action == "add":
+            ip("-6", "route", "add", *route_args(dst, after))
+        elif action == "replace":
+            ip("-6", "route", "replace", *route_args(dst, after))
+        elif action == "delete":
+            ip("-6", "route", "del", *route_args(dst, before))
+        else:
+            raise ValueError("Invalid operation")
+        if self.kernel_state(dst) != after:
+            raise RuntimeError(f"Route mutation readback mismatch for {dst}")
+        if after is None:
+            self.journal.remove(dst)
+        else:
+            self.journal.set(dst, "installed", None, after)
+
     def add(self, dst, route, reason):
-        prefix = "[dry run] would add" if self.dry_run else "Adding"
-        log.info("%s route %s %s metric %d (%s)", prefix, dst, describe(route["hops"]),
-                 route["metric"], reason)
+        log.info("%s route %s %s (%s)", "Would add" if self.dry_run else "Adding", dst, describe(route["hops"]), reason)
         if self.dry_run:
             self.simulated.setdefault(dst, []).append(route)
         else:
-            ip("-6", "route", "add", *route_args(dst, route))
+            self.mutate(dst, None, route, "add")
 
     def delete(self, dst, route, reason):
-        prefix = "[dry run] would remove" if self.dry_run else "Removing"
-        log.info("%s route %s %s metric %d (%s)", prefix, dst, describe(route["hops"]),
-                 route["metric"], reason)
+        log.info("%s route %s %s (%s)", "Would remove" if self.dry_run else "Removing", dst, describe(route["hops"]), reason)
         if self.dry_run:
             self.simulated[dst].remove(route)
             if not self.simulated[dst]:
                 del self.simulated[dst]
         else:
-            ip("-6", "route", "del", dst, "proto", str(PROTO), "metric", str(route["metric"]))
+            self.mutate(dst, route, None, "delete")
+
+    def verify(self, dst, expected):
+        if self.kernel_state(dst) != expected:
+            raise RuntimeError(f"Route verification failed for {dst}")
+
+    def replace(self, dst, old, new):
+        if self.dry_run:
+            self.delete(dst, old, "replacing override")
+            self.add(dst, new, "replacement override")
+        else:
+            if old["metric"] != new["metric"]:
+                raise RuntimeError("Refusing metric change during replacement")
+            self.mutate(dst, old, new, "replace")
 
     def log_watched(self, watched):
         for dst in self.watched.keys() - watched.keys():
@@ -204,7 +401,10 @@ class Guard:
     def desired(self, watched, taken):
         result = {}
         for dst, route in watched.items():
-            healthy = tuple(h for h in route["hops"] if self.hops[h].healthy)
+            # Unknown next hops are not evidence of a failure or a safe path.
+            if any(self.hops[h].healthy is None for h in route["hops"]):
+                continue
+            healthy = tuple(h for h in route["hops"] if self.hops[h].healthy is True)
             if not healthy or len(healthy) == len(route["hops"]):
                 continue
             metric = route["metric"] - 1
@@ -220,26 +420,32 @@ class Guard:
 
     def reconcile(self, desired, own):
         for dst, routes in list(own.items()):
-            for route in list(routes):
-                want = desired.get(dst)
-                if want == route:
+            if self.dry_run:
+                ra = self.watched.get(dst)
+                if not ra or len(routes) != 1 or routes[0]["metric"] != ra["metric"] - 1 or not set(routes[0]["hops"]).issubset(set(ra["hops"])):
                     continue
-                if want:
-                    reason = "healthy next hops changed"
-                elif dst in self.watched:
-                    healthy = [self.hops[h].healthy for h in self.watched[dst]["hops"]]
-                    reason = ("all next hops healthy" if all(healthy) else
-                              "no healthy next hop left" if not any(healthy) else
-                              "metric not available")
-                else:
-                    reason = "NetworkManager route no longer has several next hops"
-                self.delete(dst, route, reason)
+                old = routes[0]
+            else:
+                old = self.journal.owned(dst)
+                if old is None or routes != [old]:
+                    log.warning("Preserving unowned or ambiguous protocol-%d route %s", PROTO, dst)
+                    continue
+                if dst not in self.watched:
+                    log.warning("Preserving journal-owned override %s while RA is absent", dst)
+                    continue
+            want = desired.get(dst)
+            if want == old:
+                continue
+            if want:
+                self.replace(dst, old, want)
+            else:
+                self.delete(dst, old, "no longer needed")
         for dst, route in desired.items():
-            if route not in own.get(dst, []):
-                dead = [h[0] for h in self.watched[dst]["hops"] if not self.hops[h].healthy]
-                self.add(dst, route, f"dead next hop {', '.join(dead)}")
+            if dst not in own:
+                self.add(dst, route, "failed next hop detected")
 
     def step(self):
+        self.recover()
         watched, kernel_own, taken = read_routes(self.filters)
         self.log_watched(watched)
         self.check_hops(watched)
@@ -248,10 +454,13 @@ class Guard:
     def cleanup(self):
         if self.dry_run:
             return
-        _, own, _ = read_routes(self.filters)
+        watched, own, _ = read_routes(self.filters)
+        self.watched = watched
+        # Graceful shutdown removes only journal-owned exact routes, even without RA.
         for dst, routes in own.items():
-            for route in routes:
-                self.delete(dst, route, "shutting down")
+            old = self.journal.owned(dst)
+            if old is not None and routes == [old]:
+                self.delete(dst, old, "graceful shutdown")
 
     def run(self):
         while True:
@@ -276,17 +485,34 @@ def load_options():
             options.update(json.load(f))
     except FileNotFoundError:
         pass
+    if not isinstance(options.get("prefixes"), list) or not all(isinstance(p, str) for p in options["prefixes"]):
+        raise ValueError("prefixes must be a list of strings")
+    for key, low, high in (("probe_interval", 2, 60), ("dead_after", 5, 1800), ("healthy_after", 5, 3600)):
+        val = options.get(key)
+        if type(val) is not int or not low <= val <= high:
+            raise ValueError(f"{key} must be an integer in [{low}, {high}]")
+    if type(options.get("dry_run")) is not bool:
+        raise ValueError("dry_run must be boolean")
+    if options.get("log_level") not in ("debug", "info", "warning", "error"):
+        raise ValueError("invalid log_level")
+    for p in options["prefixes"]:
+        ipaddress.IPv6Network(p, strict=False)
     return options
 
 
 def main():
-    options = load_options()
+    try:
+        options = load_options()
+    except (ValueError, TypeError) as exc:
+        print(f"Invalid configuration: {exc}", file=sys.stderr)
+        sys.exit(1)
     logging.basicConfig(level=options["log_level"].upper(), stream=sys.stdout,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     try:
         guard = Guard(options)
-    except ValueError as exc:
-        log.error("Invalid prefix filter: %s", exc)
+        guard.recover()
+    except (ValueError, RuntimeError, OSError) as exc:
+        log.error("Cannot safely initialize guard: %s", exc)
         sys.exit(1)
 
     def stop(signum, _frame):

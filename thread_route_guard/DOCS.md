@@ -88,3 +88,15 @@ ip -6 neigh show dev <interface>  # neighbour state of the border routers
   [openthread/openthread#13656](https://github.com/openthread/openthread/issues/13656)
 - OpenThread's routing manager does the same active check for peer border routers
   (`OPENTHREAD_CONFIG_BORDER_ROUTING_ROUTER_ACTIVE_CHECK_TIMEOUT`).
+
+### Experimental v0.1.2 ownership journal
+
+In active mode Route Guard records intended route mutations in its private persistent
+`/data/route_guard_state.json` before changing kernel routes. It verifies kernel state
+and commits the journal afterward. On restart it reconciles pending records with the
+kernel. If a route has disappeared (for example after reboot), its stale ownership
+record is cleared; conflicting routes are never adopted or overwritten.
+
+Active routing requires an explicit nonempty `prefixes` list. Dry-run performs no
+route mutations and does not write the ownership journal. The journal is not the
+Supervisor-managed `/data/options.json` file. This is an experimental release.
