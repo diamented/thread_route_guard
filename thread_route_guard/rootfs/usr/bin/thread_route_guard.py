@@ -118,7 +118,13 @@ def probe(hop):
         result = subprocess.run(["ndisc6", "-q", "-1", "-r", "3", "-w", "1000", gateway, dev],
                                 capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
-        return False, "timeout"
+        return None, "probe timed out (unknown, not dead)"
+    except OSError as exc:
+        return None, f"probe execution failed: {exc}"
+    # ndisc6 exit 0 means a reply, exit 1 means no reply. Other codes
+    # indicate invocation or system errors and must not mark a router dead.
+    if result.returncode not in (0, 1):
+        return None, f"ndisc6 error {result.returncode}: {result.stderr.strip()}"
     return result.returncode == 0, result.stderr.strip()
 
 
@@ -184,6 +190,12 @@ class Guard:
         now = time.monotonic()
         for hop, (ok, detail) in results.items():
             state = self.hops.setdefault(hop, Hop())
+            if ok is None:
+                # Unknown is not evidence of a dead router. Reset the
+                # consecutive contrary interval rather than acting on it.
+                state.contrary_since = None
+                log.warning("Probe indeterminate for %s%%%s: %s", hop[0], hop[1], detail)
+                continue
             log.debug("Probe %s%%%s: %s %s", hop[0], hop[1], "ok" if ok else "failed", detail)
             if state.update(ok, now, self.opt["dead_after"], self.opt["healthy_after"]):
                 log.info("Next hop %s dev %s is %s", hop[0], hop[1],
@@ -283,6 +295,7 @@ def main():
             guard.cleanup()
         except Exception as exc:
             log.error("Cleanup failed: %s: %s", type(exc).__name__, exc)
+            sys.exit(1)
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, stop)

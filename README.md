@@ -1,29 +1,29 @@
-# Thread Route Guard
+# Thread Route Guard (hardened test fork)
 
-Home Assistant app (formerly add-on) that keeps Matter-over-Thread devices reachable when one
-of several Thread border routers fails.
+Experimental fork of [skohls/thread_route_guard](https://github.com/skohls/thread_route_guard).
+Not an upstream release and not yet qualified for production active routing.
 
-Home Assistant OS keeps the route over a dead border router for up to 30 minutes and sends
-part of the Thread traffic into the void. This app checks every border router actively and
-routes around the dead ones until they are back. Details, options and limits:
-[`thread_route_guard/DOCS.md`](thread_route_guard/DOCS.md).
+This repository intentionally retains the upstream `thread_route_guard/` directory.
+It contains exactly one Home Assistant Marketplace app with slug
+`thread_route_guard_hardened` and version `0.1.1`.
 
-## Installation
+## Install (only after GitHub Actions builds and publishes both architecture images)
 
-1. Settings → Apps → App store → ⋮ → Repositories, add
-   `https://github.com/skohls/thread_route_guard`.
-2. Install **Thread Route Guard** and start it. The defaults need no changes.
+Add `https://github.com/diamented/thread_route_guard` under Home Assistant
+Settings > Apps > Marketplace > Repositories.
 
-## Development
+**Do not install or run this test app concurrently with the existing local app.**
+Plan a controlled one-instance cutover after verifying the published images.
+Before starting, configure the production prefix filter and verify `dry_run: true`.
+The published default prefix filter is empty to avoid embedding a private OMR
+prefix in the public repository; an empty filter watches all eligible RA routes.
 
-- `scripts/deploy-local.sh <ssh host>` copies the app to `/local_apps` on a Home Assistant host
-  (through the Terminal & SSH app) and rebuilds it there as `local_thread_route_guard`. Uninstall
-  the store version first, two running copies would fight over the same route.
-- Every push to `main` builds the images for amd64 and aarch64 and publishes them to
-  `ghcr.io/skohls/{arch}-addon-thread_route_guard` under the version from `config.yaml` and
-  `latest`. A version that is already published is not overwritten, so raise `version` and add a
-  `CHANGELOG.md` entry for every release.
+The `image` key points to `ghcr.io/diamented/{arch}-addon-thread_route_guard_hardened`.
+The workflow keeps `APP: thread_route_guard` because that is the source folder.
 
-## License
+## Source and license
 
-[MIT](LICENSE)
+The routing implementation is based on the original MIT-licensed project by
+Stephan Kohls. See [LICENSE](LICENSE). This fork contains the previously
+lab-tested hardening changes; Marketplace image publication and installation
+must be verified separately.
