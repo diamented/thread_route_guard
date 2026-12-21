@@ -140,11 +140,13 @@ def probe(hop):
         return None, "probe timed out (unknown, not dead)"
     except OSError as exc:
         return None, f"probe execution failed: {exc}"
-    # ndisc6 exit 0 means a reply, exit 1 means no reply. Other codes
-    # indicate invocation or system errors and must not mark a router dead.
-    if result.returncode not in (0, 1):
-        return None, f"ndisc6 error {result.returncode}: {result.stderr.strip()}"
-    return result.returncode == 0, result.stderr.strip()
+    # ndisc6: 0 = neighbor replied, 2 = no response after retries,
+    # 1 = execution error. Never classify a tool error as router failure.
+    if result.returncode == 0:
+        return True, result.stderr.strip()
+    if result.returncode == 2:
+        return False, "no neighbor advertisement after retries"
+    return None, f"ndisc6 error {result.returncode}: {result.stderr.strip()}"
 
 
 def route_args(dst, route):

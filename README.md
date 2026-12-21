@@ -5,7 +5,7 @@ Not an upstream release and not yet qualified for production active routing.
 
 This repository intentionally retains the upstream `thread_route_guard/` directory.
 It contains exactly one Home Assistant Home Assistant app with slug
-`thread_route_guard_hardened` and version `0.1.2`.
+`thread_route_guard_hardened` and version `0.1.3`.
 
 ## Install (only after GitHub Actions builds and publishes both architecture images)
 

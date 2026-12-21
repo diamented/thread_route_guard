@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.3 (experimental probe classification correction)
+- Correct ndisc6 exit status handling:
+  - Exit 0: neighbor responded, healthy probe.
+  - Exit 2: no response after retries, failed probe.
+  - Exit 1: execution error, indeterminate probe.
+  - Unexpected exit codes and execution timeouts remain indeterminate.
+- Preserve the existing 30-second failure and 60-second recovery hysteresis.
+- Add nine regression tests covering probe exit codes, errors, timeouts, failure detection, and recovery.
+- Preserve the write-ahead ownership journal and crash-recovery behavior.
+- No changes to protocol 197, route metrics, app slug, image naming, or GitHub Actions workflow.
+- Keep dry-run enabled by default pending Stage 4 qualification.
+
 ## 0.1.2 (experimental release candidate)
 - Add durable write-ahead route ownership journal under the app's existing `/data` volume.
 - Record intent before route addition, replacement, or deletion; verify kernel state before committing.

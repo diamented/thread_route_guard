@@ -100,3 +100,10 @@ record is cleared; conflicting routes are never adopted or overwritten.
 Active routing requires an explicit nonempty `prefixes` list. Dry-run performs no
 route mutations and does not write the ownership journal. The journal is not the
 Supervisor-managed `/data/options.json` file. This is an experimental release.
+
+### v0.1.3 probe exit-status correction
+
+`ndisc6` exits 0 when a neighbor replies, 2 when it receives no reply after
+retries, and 1 for an execution error. Code 2 is a failed health observation
+and participates in the existing `dead_after` hysteresis. Code 1 and tool
+timeouts are indeterminate and cannot by themselves declare a router dead.
