@@ -37,3 +37,7 @@ for active routing. This candidate remains experimental until HAOS qualification
 
 Tests: `python3 -m unittest discover -s tests -p 'test_*.py'`.
 Isolated root-only Linux tests are in `tests/lab/`; run them only on a disposable VM.
+
+### v0.1.4 candidate (not deployed)
+
+N-next-hop uncertainty handling and multi-hop regression tests. Production v0.1.3 remains the known-good version until isolated kernel/SIGKILL qualification and controlled upgrade.

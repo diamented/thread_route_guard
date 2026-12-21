@@ -266,6 +266,7 @@ class Guard:
         self.watched = {}
         self.simulated = {}  # own routes in dry-run mode, dst -> list of routes
         self.blocked = set()  # prefixes whose metric below NetworkManager's is taken
+        self.uncertain = set()  # watched prefixes with unestablished next-hop health
         self.failing = None
         self.pool = ThreadPoolExecutor(max_workers=8)
 
@@ -402,9 +403,13 @@ class Guard:
 
     def desired(self, watched, taken):
         result = {}
+        self.uncertain = set()
         for dst, route in watched.items():
             # Unknown next hops are not evidence of a failure or a safe path.
             if any(self.hops[h].healthy is None for h in route["hops"]):
+                # No reliable decision: do not add, replace, OR remove an
+                # existing owned override until every advertised hop is known.
+                self.uncertain.add(dst)
                 continue
             healthy = tuple(h for h in route["hops"] if self.hops[h].healthy is True)
             if not healthy or len(healthy) == len(route["hops"]):
@@ -422,6 +427,8 @@ class Guard:
 
     def reconcile(self, desired, own):
         for dst, routes in list(own.items()):
+            if dst in self.uncertain and dst in self.watched:
+                continue
             if self.dry_run:
                 ra = self.watched.get(dst)
                 if not ra or len(routes) != 1 or routes[0]["metric"] != ra["metric"] - 1 or not set(routes[0]["hops"]).issubset(set(ra["hops"])):

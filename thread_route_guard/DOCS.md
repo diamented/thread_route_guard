@@ -107,3 +107,16 @@ Supervisor-managed `/data/options.json` file. This is an experimental release.
 retries, and 1 for an execution error. Code 2 is a failed health observation
 and participates in the existing `dead_after` hysteresis. Code 1 and tool
 timeouts are indeterminate and cannot by themselves declare a router dead.
+
+
+#### v0.1.4 N-next-hop qualification candidate
+
+Health is tracked independently for each advertised next hop. An override may
+contain any nonempty subset of confirmed healthy next hops. If any advertised
+next hop has unknown health, the guard makes no new routing decision and
+preserves an existing journal-owned override until health is established.
+This conservative policy does not establish that a previously healthy gateway
+remains reachable; monitor prolonged indeterminate probes.
+
+The N-next-hop tests are mocked and must be followed by isolated real-kernel
+and interrupted-replacement tests before live deployment.

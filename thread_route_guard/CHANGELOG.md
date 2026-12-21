@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 (experimental N-next-hop safety candidate)
+- Preserve journal-owned overrides when a watched next hop has unknown health; do not infer recovery from missing evidence.
+- Add three- and four-next-hop route transition and interrupted-replacement regression tests.
+- No changes to routing protocol, metric policy, image naming, or builder workflow.
+- Requires isolated real-kernel and SIGKILL multi-hop qualification before deployment.
+
 ## 0.1.3 (experimental probe classification correction)
 - Correct ndisc6 exit status handling:
   - Exit 0: neighbor responded, healthy probe.
