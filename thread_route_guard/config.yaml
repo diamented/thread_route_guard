@@ -1,5 +1,5 @@
 name: Thread Route Guard (Hardened Test)
-version: "0.1.4"
+version: "0.1.5"
 slug: thread_route_guard_hardened
 description: >-
   Routes around dead Thread border routers that Home Assistant OS keeps in its
@@ -22,6 +22,9 @@ options:
   healthy_after: 60
   dry_run: true
   log_level: info
+  rest_probe_enabled: false
+  rest_port: 8081
+  rest_timeout: 3
 schema:
   prefixes:
     - str
@@ -30,3 +33,6 @@ schema:
   healthy_after: int(5,3600)
   dry_run: bool
   log_level: list(debug|info|warning|error)
+  rest_probe_enabled: bool
+  rest_port: int(1,65535)
+  rest_timeout: int(1,10)

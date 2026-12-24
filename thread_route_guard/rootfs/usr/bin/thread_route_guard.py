@@ -24,6 +24,7 @@ import logging
 import os
 import tempfile
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -39,6 +40,9 @@ DEFAULTS = {
     "healthy_after": 60,
     "dry_run": False,
     "log_level": "info",
+    "rest_probe_enabled": False,
+    "rest_port": 8081,
+    "rest_timeout": 3,
 }
 
 log = logging.getLogger("thread_route_guard")
@@ -149,6 +153,71 @@ def probe(hop):
     return None, f"ndisc6 error {result.returncode}: {result.stderr.strip()}"
 
 
+def rest_probe(hop, port=8081, timeout=3):
+    """Scoped IPv6 REST role health; failures are unhealthy when opted in.
+
+    The route's outgoing interface supplies the scope ID. No DNS, IP mapping,
+    proxy or escaped URL zone identifiers are needed.
+    """
+    gateway, dev = hop
+    try:
+        if not ipaddress.IPv6Address(gateway).is_link_local:
+            return False, "non-link-local next hop"
+        scope = socket.if_nametoindex(dev)
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect((gateway, port, 0, scope))
+            sock.sendall(b"GET /node/state HTTP/1.1\r\nHost: otbr\r\nConnection: close\r\nAccept: application/json\r\n\r\n")
+            response = bytearray()
+            while len(response) <= 8192:
+                chunk = sock.recv(min(4096, 8193 - len(response)))
+                if not chunk:
+                    break
+                response.extend(chunk)
+        if len(response) > 8192:
+            return False, "REST response too large"
+        header, sep, body = bytes(response).partition(b"\r\n\r\n")
+        if not sep:
+            return False, "incomplete REST headers"
+        lines = header.split(b"\r\n")
+        status_line = lines[0].split()
+        if len(status_line) != 3 or not status_line[0].startswith(b"HTTP/1.") or status_line[1] != b"200":
+            return False, "REST non-200 response"
+        headers = {}
+        for line in lines[1:]:
+            if b":" not in line:
+                return False, "malformed REST header"
+            key, val = line.split(b":", 1)
+            headers[key.strip().lower()] = val.strip().lower()
+        if b"transfer-encoding" in headers:
+            return False, "unsupported transfer encoding"
+        if b"content-length" in headers:
+            length = int(headers[b"content-length"])
+            if length != len(body):
+                return False, "incomplete REST body"
+        role = json.loads(body.decode("utf-8"))
+        if not isinstance(role, str):
+            return False, "invalid REST role type"
+        role = role.strip().lower()
+        if role in ("router", "leader", "child"):
+            return True, role
+        return False, "REST role " + repr(role)
+    except (OSError, TimeoutError, ValueError, UnicodeError) as exc:
+        return False, f"REST failure: {type(exc).__name__}: {exc}"
+
+
+def combined_probe(hop, rest_enabled=False, rest_port=8081, rest_timeout=3):
+    ns_ok, ns_detail = probe(hop)
+    if not rest_enabled:
+        return ns_ok, ns_detail
+    # NS errors remain indeterminate (as in v0.1.4). An NS failure is
+    # conclusive enough to avoid a redundant REST request.
+    if ns_ok is not True:
+        return ns_ok, "NS: " + ns_detail
+    rest_ok, rest_detail = rest_probe(hop, rest_port, rest_timeout)
+    return rest_ok, "REST: " + rest_detail
+
+
 def route_args(dst, route):
     args = [dst, "proto", str(PROTO), "metric", str(route["metric"])]
     if len(route["hops"]) == 1:
@@ -157,7 +226,6 @@ def route_args(dst, route):
     for gateway, dev in route["hops"]:
         args += ["nexthop", "via", gateway, "dev", dev]
     return args
-
 
 
 def route_record(route):
@@ -253,6 +321,7 @@ class OwnershipJournal:
     def owned(self, dst):
         e = self.entries.get(dst)
         return e["after"] if e and e["state"] == "installed" else None
+
 
 class Guard:
     def __init__(self, options, journal_path=JOURNAL_FILE):
@@ -386,7 +455,9 @@ class Guard:
         keys = {hop for route in watched.values() for hop in route["hops"]}
         for hop in self.hops.keys() - keys:
             del self.hops[hop]
-        results = dict(zip(keys, self.pool.map(probe, keys)))
+        results = dict(zip(keys, self.pool.map(
+            lambda h: combined_probe(h, self.opt["rest_probe_enabled"],
+                                     self.opt["rest_port"], self.opt["rest_timeout"]), keys)))
         now = time.monotonic()
         for hop, (ok, detail) in results.items():
             state = self.hops.setdefault(hop, Hop())
@@ -504,6 +575,12 @@ def load_options():
         raise ValueError("dry_run must be boolean")
     if options.get("log_level") not in ("debug", "info", "warning", "error"):
         raise ValueError("invalid log_level")
+    if type(options.get("rest_probe_enabled")) is not bool:
+        raise ValueError("rest_probe_enabled must be boolean")
+    for key, low, high in (("rest_port", 1, 65535), ("rest_timeout", 1, 10)):
+        value = options.get(key)
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{key} must be integer in [{low}, {high}]")
     for p in options["prefixes"]:
         ipaddress.IPv6Network(p, strict=False)
     return options
@@ -535,10 +612,17 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    log.info("Thread Route Guard started: prefixes=%s, probe every %ds, dead after %ds, "
-             "healthy after %ds%s", options["prefixes"] or "all", options["probe_interval"],
-             options["dead_after"], options["healthy_after"],
-             ", DRY RUN (no route changes)" if guard.dry_run else "")
+
+    log.info(
+        "Thread Route Guard started: prefixes=%s, probe every %ds, "
+        "dead after %ds, healthy after %ds, REST %s%s",
+        options["prefixes"] or "all",
+        options["probe_interval"],
+        options["dead_after"],
+        options["healthy_after"],
+        "enabled" if options["rest_probe_enabled"] else "disabled",
+        ", DRY RUN (no route changes)" if guard.dry_run else "",
+    )
     guard.run()
 
 

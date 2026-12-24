@@ -19,3 +19,15 @@ configuration:
   log_level:
     name: Log level
     description: Amount of log output. State changes are logged at info level.
+  rest_probe_enabled:
+    name: Enable OTBR REST health probing
+    description: >-
+      When enabled, REST response failures count as unhealthy router observations
+      after failure hysteresis. Disable to retain original Neighbor
+      Solicitation-only behavior.
+  rest_port:
+    name: REST port
+    description: TCP port for the discovered next hop's read-only node state endpoint.
+  rest_timeout:
+    name: REST timeout
+    description: Maximum seconds for a REST response.

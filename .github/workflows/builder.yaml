@@ -1,3 +1,4 @@
+
 name: Build app images
 
 on:
@@ -59,7 +60,7 @@ jobs:
           echo "image=$image" >> "$GITHUB_OUTPUT"
 
       - uses: docker/login-action@v3
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -68,7 +69,7 @@ jobs:
       # Published versions are immutable: a version that already exists is not pushed again.
       - name: Check whether this version is already published
         id: published
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push'
         run: |
           if docker manifest inspect "${{ steps.info.outputs.image }}:${{ steps.info.outputs.version }}" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
@@ -92,7 +93,7 @@ jobs:
             io.hass.arch=${{ matrix.arch }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
-          push: ${{ github.event_name != 'pull_request' && steps.published.outputs.exists != 'true' }}
+          push: ${{ github.event_name == 'push' && steps.published.outputs.exists != 'true' }}
           tags: |
             ${{ steps.info.outputs.image }}:${{ steps.info.outputs.version }}
             ${{ steps.info.outputs.image }}:latest
