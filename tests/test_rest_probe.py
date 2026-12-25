@@ -69,7 +69,7 @@ class RestTests(unittest.TestCase):
             nh = [{'gateway': f'fe80::{i+1}', 'dev': 'test0'} for i in range(count)]
             with patch.object(rg, 'ip', return_value=json.dumps([{'dst':P,'protocol':'ra','metric':105,'nexthops':nh}])):
                 watched, own, taken = rg.read_routes([rg.ipaddress.IPv6Network(P)])
-            self.assertEqual(len(watched.get(P, {}).get('hops', ())), count if count >= 2 else 0)
+            self.assertEqual(len(watched.get(P, {}).get('hops', ())), count)
             self.assertEqual(own, {})
             self.assertEqual(taken[P], {105})
     def test_failure_recovery_and_indeterminate_hysteresis(self):
