@@ -1,23 +1,22 @@
 # Thread Route Guard
 
-Thread Route Guard keeps Matter-over-Thread devices reachable from
-Home Assistant OS when one or more OpenThread Border Routers become
-unavailable.
+Thread Route Guard keeps Matter-over-Thread devices reachable from Home Assistant OS (HAOS) when one or more OpenThread Border Routers (OTBRs) become unavailable.
 
-This documentation covers the hardened fork through the v0.1.5
-development candidate.
+This documentation covers the hardened fork through **v0.1.6**.
 
-Version 0.1.4 remains the production baseline. Version 0.1.5
-has not yet completed qualification or been deployed.
+- **v0.1.6:** Debian lab-qualified development candidate. HAOS acceptance pending.
+- **v0.1.5:** Previously qualified and deployed operational version. Retained for rollback.
+- **v0.1.4:** Earlier qualified production baseline.
+
+The hardened fork is experimental and is not an official upstream release.
 
 ## The problem
 
-Every Thread border router announces the route to its Thread network
-(the OMR prefix) to the LAN in a Router Advertisement (RA) Route
-Information Option.
+Thread border routers advertise routes to their Thread network's Off-Mesh-Routable (OMR) prefix on the infrastructure LAN using Router Advertisement (RA) Route Information Options.
 
-With two or more border routers, NetworkManager on the Home Assistant
-OS host can install one IPv6 route with several next hops:
+When multiple border routers advertise the same OMR prefix, NetworkManager on HAOS can install an IPv6 multipath route.
+
+For example:
 
 ```text
 fd98:3f8a:845e:1::/64 proto ra metric 105
@@ -25,80 +24,108 @@ fd98:3f8a:845e:1::/64 proto ra metric 105
     nexthop via fe80::9afe:54ff:fe6b:c588 dev enp6s18 weight 1
 ```
 
-The example above represents the existing HomeOps environment.
+If a border router disappears without withdrawing its advertisement, its next hop can remain in the RA-learned route until the advertised lifetime expires.
 
-When a border router disappears without withdrawing its route,
-its next hop can remain in the RA-learned route until the
-announced lifetime expires.
+An advertised lifetime of 1800 seconds can leave a stale route for up to 30 minutes.
 
-OpenThread commonly announces a route lifetime of 1800 seconds,
-so the stale route may remain for up to 30 minutes.
+During that interval, Linux may continue selecting an unreachable next hop for some IPv6 traffic, causing intermittent Matter connectivity failures even when another border router remains operational.
 
-During this period, the kernel can continue selecting the
-unreachable next hop for some IPv6 flows.
+Restarting Matter Server does not correct the underlying stale route selection.
 
-Matter devices reached through that next hop can become
-temporarily unreachable, even though another Thread border
-router remains operational.
+NetworkManager can also restore manually deleted RA-learned routes from cached advertisements.
 
-Restarting Matter Server does not correct the underlying
-stale IPv6 next-hop selection.
+### The v0.1.6 single-next-hop problem
 
-The Linux kernel can detect failed neighbors, but its
-multipath behavior depends on IPv6 forwarding configuration.
-Home Assistant OS operates with forwarding enabled.
+During controlled testing of an OTBR-B reboot, NetworkManager changed the watched OMR route from a metric-105 multipath route to a metric-100 route containing only OTBR-M.
 
-NetworkManager may also restore manually deleted next hops
-from its cached Router Advertisements.
+The earlier Route Guard implementation required multiple advertised next hops before considering an RA route eligible for monitoring.
+
+Consequently, it could stop monitoring the prefix during this transition, even though a valid RA-learned route and next hop still existed.
+
+Version 0.1.6 corrects that discovery limitation.
 
 ## What Thread Route Guard does
 
-Thread Route Guard monitors the RA-learned IPv6 multipath
-routes and probes their advertised next hops.
+Route Guard monitors eligible RA-learned IPv6 routes and probes their advertised next hops.
 
-When at least one next hop is confirmed unhealthy and
-another is confirmed healthy, it installs a temporary
-lower-metric route containing only confirmed healthy next hops.
+When an advertised next hop is confirmed unhealthy and another is confirmed healthy, it can install a temporary lower-metric IPv6 route containing only the confirmed healthy next hops.
 
-This route takes precedence over NetworkManager's
-RA-learned multipath route.
+This override takes precedence over NetworkManager's RA route.
 
-When all advertised next hops recover, Route Guard removes
-its temporary override.
+When the original advertised next hops recover, or an override is no longer justified, Route Guard reconciles and removes its owned override subject to health and ownership safeguards.
 
-It also removes an override when the RA route no longer
-requires it, subject to its route ownership and health
-uncertainty safeguards.
+Route Guard:
 
-Route Guard does not modify or delete NetworkManager's
-RA-learned routes.
-
-Its own routes use routing protocol number 197.
+- Does not modify or delete NetworkManager's RA-learned routes.
+- Uses routing protocol **197** for its own routes.
+- Maintains a persistent write-ahead ownership journal.
+- Does not adopt or delete routes whose ownership cannot be established.
+- Supports dynamically discovered next hops without a manually maintained router inventory.
 
 ## Route discovery
 
-Route Guard discovers watched routes automatically.
+Version 0.1.6 recognizes eligible routes with one or more advertised next hops.
 
-Eligible routes are:
+Eligible routes must be:
 
-- IPv6 routes learned from Router Advertisements
-- Routes with at least two next hops
-- Non-default routes
-- Routes matching the configured prefix filter
+- IPv6 routes learned from Router Advertisements.
+- Non-default routes.
+- Within the configured prefix filter.
+- Associated with a valid outgoing interface and advertised next hop.
 
-The outgoing interface is obtained from the route.
+The outgoing interface is discovered from the route itself.
 
-No manually maintained router-to-next-hop mapping is required.
+No static router-to-next-hop mapping is required.
 
-The design supports two, three, four, or more discovered
-next hops, subject to successful qualification.
+### Multiple advertised next hops
+
+When two or more next hops are advertised, Route Guard monitors the discovered candidates independently.
+
+It applies the existing health, hysteresis, route-selection, and ownership policies.
+
+The architecture supports additional border routers without requiring manual mappings.
+
+### One advertised next hop
+
+A valid single-next-hop RA route remains eligible for monitoring.
+
+Route Guard continues health observations and tracks route transitions even when NetworkManager no longer represents the prefix as a multipath route.
+
+One advertised next hop does not automatically mean that next hop is healthy.
+
+If there is no confirmed healthy alternative, Route Guard cannot create a safe alternate path.
+
+It must not invent a next hop or assume recovery.
+
+### No advertised next hops
+
+If no eligible advertised next hop remains:
+
+- The missing route state is treated as a degraded condition.
+- Route Guard must not invent a replacement gateway.
+- It must not infer that a previously unhealthy router has recovered.
+- Any existing journal-owned route state remains subject to ownership and reconciliation safeguards.
+
+Loss of RA information does not authorize deletion of unrelated routes.
+
+### Route transition example
+
+The following transition was included in v0.1.6 Stage 5 kernel qualification:
+
+| Stage | Kernel route state | Expected monitoring |
+| --- | --- | --- |
+| Normal | Metric-105 RA multipath, OTBR-B and OTBR-M | Monitor both |
+| OTBR-B unavailable | Metric-100 RA single-hop, OTBR-M | Continue monitoring OTBR-M |
+| No eligible advertised next hop | No usable RA candidate | Report degraded state; invent no route |
+| OTBR-B returns | Multipath advertisement restored | Rediscover and monitor both |
+
+Recovery remains subject to the configured hysteresis and route ownership rules.
 
 ## Route metrics
 
-NetworkManager assigns metrics to its RA-learned routes.
+NetworkManager determines the metric of the RA-learned route.
 
-Route Guard installs its temporary override with a metric
-one below the watched multipath route's metric.
+Route Guard's override uses a metric one below the watched route's metric.
 
 For example:
 
@@ -107,64 +134,62 @@ NetworkManager RA route: metric 105
 Route Guard override:    metric 104
 ```
 
-The lower metric makes the Route Guard route preferred.
+A lower metric causes the Route Guard override to take precedence.
 
-Before installing an override, Route Guard checks for
-conflicting routes using the proposed metric.
+For a watched metric-100 route, the corresponding one-below metric would be 99 if an override were justified and safe.
 
-It must not overwrite unrelated routes.
+This does not mean Route Guard automatically installs an override for every single-next-hop route.
+
+Before a mutation, Route Guard must verify:
+
+- The health evidence justifies the action.
+- A confirmed healthy next hop exists.
+- The proposed route does not conflict with unrelated routes.
+- Existing route ownership can be established.
+- The action remains within the configured prefix filter.
 
 ## Route ownership
 
 All Route Guard-managed routes use routing protocol 197.
 
-Inspect them with:
+Inspect them on the HAOS host with:
 
-```sh
+```bash
 ip -6 route show proto 197
 ```
 
-The application also maintains a persistent write-ahead
-ownership journal in active mode:
+In active mode, the persistent write-ahead journal is stored at:
 
 ```text
 /data/route_guard_state.json
 ```
 
-The journal records intended route mutations before
-changing kernel routes.
+The journal records intended route mutations before kernel changes.
 
-After a mutation, Route Guard verifies kernel state
-and commits the journal record.
+After a mutation, Route Guard verifies kernel state and commits the corresponding journal record.
 
-On restart, it reconciles journal records against
-actual kernel routes.
+On restart, the application reconciles journal records with actual kernel routes.
 
-The application must not adopt, replace, or delete
-routes whose ownership cannot be established.
+It must not adopt, replace, or delete routes whose ownership cannot be established.
 
-The journal is separate from:
+The journal is separate from the Supervisor-managed configuration file:
 
 ```text
 /data/options.json
 ```
 
-which is managed by the Home Assistant Supervisor.
+Dry-run mode does not modify kernel routes or write the ownership journal.
 
 ## Health probing
 
 ### Neighbor Solicitation
 
-The original health mechanism uses IPv6 Neighbor
-Solicitation through `ndisc6`.
+The original health mechanism uses IPv6 Neighbor Solicitation through `ndisc6`.
 
-A successful response indicates that the next hop
-is reachable at the IPv6 neighbor-discovery level.
+A successful response indicates neighbor-level reachability, not necessarily successful end-to-end Thread forwarding.
 
-The following probe outcomes are recognized:
-
-| ndisc6 result | Interpretation |
-|---|---|
+| `ndisc6` result | Interpretation |
+| --- | --- |
 | Exit code 0 | Healthy observation |
 | Exit code 2 | Failed observation |
 | Exit code 1 | Indeterminate execution error |
@@ -172,46 +197,33 @@ The following probe outcomes are recognized:
 | Invocation failure | Indeterminate |
 | Unexpected exit code | Indeterminate |
 
-Indeterminate results do not establish that a router
-is healthy or dead.
+Indeterminate results do not establish health or failure.
 
-They reset the pending contrary-state timing interval.
+They reset pending contrary-state timing rather than forcing an unjustified state transition.
 
-This behavior is preserved from v0.1.4.
+This behavior is preserved in v0.1.6.
 
-### Optional OTBR REST probing in v0.1.5
+### Optional OTBR REST probing
 
-Version 0.1.5 introduces optional REST-based Thread
-attachment health probing.
+Introduced in v0.1.5 and retained in v0.1.6, REST probing is disabled by default.
 
-REST probing is disabled by default.
+With REST disabled, Route Guard uses Neighbor Solicitation-only health assessment.
 
-When disabled, Route Guard uses only Neighbor Solicitation,
-retaining the v0.1.4 health assessment behavior.
+When REST probing is enabled:
 
-When enabled, Route Guard performs:
+1. Discover the next hop from the watched RA route.
+2. Perform Neighbor Solicitation against that next hop.
+3. If NS succeeds, establish a scoped IPv6 TCP connection using the route's outgoing interface.
+4. Request the OTBR `/node/state` endpoint.
+5. Classify the returned Thread attachment role.
+6. Apply the existing failure and recovery hysteresis.
 
-1. Dynamic discovery of the next hop from the watched RA route.
-2. Neighbor Solicitation against that next hop.
-3. If NS succeeds, a scoped IPv6 TCP connection to the
-   discovered next hop.
-4. An HTTP GET request to `/node/state`.
-5. Classification of the returned Thread role.
-
-The REST request uses the outgoing interface associated
-with the discovered RA next hop.
-
-For IPv6 link-local addresses, the socket interface scope
-is determined dynamically.
-
-No static IPv4 addresses, DNS lookups, manually configured
-router inventories, or escaped IPv6 URL zone identifiers
-are required.
+No manually configured IPv4 addresses, DNS lookups, or router-to-next-hop mappings are needed.
 
 ### REST health classification
 
 | REST result | Health observation |
-|---|---|
+| --- | --- |
 | `router` | Healthy |
 | `leader` | Healthy |
 | `child` | Healthy |
@@ -224,112 +236,85 @@ are required.
 | Malformed response | Failed |
 | Unavailable REST endpoint | Failed |
 
-A successful Neighbor Solicitation followed by a failed
-REST request is classified as a failed health observation.
+A successful Neighbor Solicitation followed by a failed REST request is a failed health observation.
 
 A failed Neighbor Solicitation does not require a REST request.
 
-An indeterminate Neighbor Solicitation result remains
-indeterminate rather than being treated as a REST failure.
+An indeterminate Neighbor Solicitation result remains indeterminate rather than becoming a REST failure.
 
-REST failure is not an instantaneous route failure.
-The existing hysteresis timers still apply.
+A REST failure does not immediately trigger route replacement. The existing hysteresis applies.
 
 ### REST limitations
 
-REST `/node/state` provides a Thread attachment signal.
+REST `/node/state` reports Thread attachment state.
 
-It does not independently prove successful end-to-end
-forwarding to every Matter-over-Thread device.
+It does not independently establish successful forwarding to every Matter-over-Thread device.
 
-When REST probing is enabled, all watched OTBR next hops
-must support and permit the configured REST requests.
+All watched OTBRs must support and permit REST requests when REST probing is enabled.
 
-If REST is unavailable or blocked, the next hop can be
-classified as unhealthy after the failure hysteresis.
+A firewall, REST listener, or shared connectivity failure may cause otherwise operational border routers to be classified unhealthy.
 
-A shared REST outage could cause all next hops to be
-classified unhealthy.
+If no confirmed healthy alternative remains, Route Guard cannot select a safe replacement.
 
-In that situation, Route Guard cannot select a confirmed
-healthy alternative and leaves the original NetworkManager
-route in control, subject to existing journal-owned
-override reconciliation.
-
-Operators should disable REST probing if the REST service
-cannot be relied upon.
+Operators should disable REST probing if the REST infrastructure cannot be relied upon.
 
 ## Failure and recovery hysteresis
 
-Route Guard tracks health independently for every
-advertised next hop.
-
 Default timing:
 
-- Probe interval: 5 seconds
-- Failure threshold: 30 seconds
-- Recovery threshold: 60 seconds
+| Parameter | Default |
+| --- | --- |
+| Probe interval | 5 seconds |
+| Failure threshold | 30 seconds |
+| Recovery threshold | 60 seconds |
 
-A next hop must produce sustained failed observations
-before being classified as dead.
+Health is tracked independently for each advertised next hop.
 
-A dead next hop must produce sustained successful
-observations before being classified as recovered.
+Sustained failed observations are required before declaring a next hop dead.
 
-Indeterminate observations reset pending contrary-state
-timing.
+Sustained successful observations are required before declaring recovery.
 
-Unhealthy next hops continue to be probed while they
-remain advertised by the watched RA route.
+Indeterminate observations reset pending contrary-state timing.
 
-This allows a recovered border router to rejoin
-the preferred route automatically.
+Unhealthy next hops continue to be probed while advertised so recovered routers can rejoin automatically.
 
 ## Unknown health and N-next-hop safety
 
-A newly discovered next hop begins with unknown health.
+Newly discovered next hops begin with unknown health.
 
 Route Guard does not assume an unknown next hop is healthy.
 
-If any advertised next hop has unknown health, the
-application makes no new route-selection decision for
-that watched prefix.
+If advertised next-hop health is unresolved, the application must not make an unjustified new route-selection decision.
 
-An existing journal-owned override is preserved until
-the required health information is established.
+An existing journal-owned override is preserved when required by ownership and health uncertainty safeguards.
 
-This conservative policy prevents uncertain observations
-from causing an unjustified route change.
+This policy prevents uncertain observations from causing unsafe route changes.
 
-It does not guarantee that an already selected next hop
-remains reachable during a prolonged indeterminate state.
+It cannot guarantee connectivity when all available paths are unavailable or indeterminate.
 
-The N-next-hop behavior requires isolated qualification
-before v0.1.5 deployment.
+The same principles apply whether one, two, or more next hops are advertised.
 
 ## Configuration
 
-The Home Assistant app Configuration tab provides:
+The Home Assistant app Configuration tab exposes:
 
 | Option | Default | Description |
-|---|---|---|
-| `prefixes` | `[]` | List of IPv6 prefixes to monitor |
+| --- | --- | --- |
+| `prefixes` | `[]` | IPv6 prefixes to monitor |
 | `probe_interval` | `5` | Seconds between health checks |
-| `dead_after` | `30` | Seconds of failed observations before declaring a next hop dead |
-| `healthy_after` | `60` | Seconds of successful observations before declaring recovery |
-| `dry_run` | `true` | Log proposed route changes without modifying kernel routes |
+| `dead_after` | `30` | Failed-observation duration before declaring a next hop dead |
+| `healthy_after` | `60` | Successful-observation duration before declaring recovery |
+| `dry_run` | `true` | Log proposed route changes without changing kernel routes |
 | `log_level` | `info` | Logging verbosity |
 | `rest_probe_enabled` | `false` | Enable optional REST health probing |
-| `rest_port` | `8081` | TCP port for the OTBR REST endpoint |
+| `rest_port` | `8081` | OTBR REST TCP port |
 | `rest_timeout` | `3` | REST request timeout in seconds |
 
 ### Prefix filtering
 
-The `prefixes` option restricts which RA-learned routes
-Route Guard is permitted to manage.
+The `prefixes` option restricts which RA-learned routes Route Guard may manage.
 
-An empty list allows observation of all eligible RA
-multipath routes in dry-run mode.
+An empty list allows dry-run observation of eligible routes.
 
 Active routing requires an explicit nonempty prefix list.
 
@@ -340,22 +325,19 @@ prefixes:
   - fd98:3f8a:845e:1::/64
 ```
 
-This is an environment-specific value, not a published
-default for other installations.
+This is an environment-specific value, not a published default.
 
 ### Dry-run mode
 
-Dry-run is enabled by default in the hardened test fork.
+With `dry_run: true`:
 
-When `dry_run: true`:
-
-- Route Guard discovers eligible routes.
+- Route Guard discovers eligible RA routes.
 - It probes next-hop health.
 - It logs proposed routing decisions.
 - It does not add, replace, or delete kernel routes.
 - It does not write the ownership journal.
 
-Dry-run is required for initial v0.1.5 HAOS qualification.
+Dry-run is required for initial v0.1.6 HAOS acceptance.
 
 ### REST disabled configuration
 
@@ -372,7 +354,7 @@ rest_port: 8081
 rest_timeout: 3
 ```
 
-This retains Neighbor Solicitation-only health probing.
+This uses Neighbor Solicitation-only health probing.
 
 ### REST enabled qualification configuration
 
@@ -389,19 +371,15 @@ rest_port: 8081
 rest_timeout: 3
 ```
 
-REST is enabled for observation, but routing changes
-remain disabled.
+REST is enabled for observation while route mutation remains disabled.
 
-Do not change to active routing until qualification
-has passed and explicit approval has been given.
+Do not enable active routing until controlled acceptance and explicit approval.
 
 ## Current HomeOps environment
 
-The existing HomeOps deployment includes:
-
 | Component | Value |
-|---|---|
-| Home Assistant OS IPv4 | `10.1.10.30` |
+| --- | --- |
+| HAOS IPv4 | `10.1.10.30` |
 | HAOS network interface | `enp6s18` |
 | Thread OMR prefix | `fd98:3f8a:845e:1::/64` |
 | OTBR-B IPv4 | `10.1.10.31` |
@@ -409,114 +387,141 @@ The existing HomeOps deployment includes:
 | OTBR-B IPv6 next hop | `fe80::9afe:54ff:fe6b:c588` |
 | OTBR-M IPv6 next hop | `fe80::9afe:54ff:fe6b:bf79` |
 | OTBR REST port | `8081` |
-| Production Route Guard | `0.1.4` |
-| Development candidate | `0.1.5` |
+| Previous operational Route Guard | `0.1.5` |
+| Current development candidate | `0.1.6` |
 
-Both OTBR appliances have completed their dual-stack
-REST and firewall configuration.
+Both OTBR appliances have completed their dual-stack REST and firewall configuration.
 
 Their REST endpoints have been verified from HAOS.
 
-The Home Assistant OTBR integrations use IPv4.
+The Home Assistant OTBR integrations use IPv4 REST endpoints.
 
-Route Guard v0.1.5 must not require changes to that
-completed REST/firewall architecture.
+Route Guard uses dynamically discovered IPv6 next hops and does not depend on the specific addresses in this table.
 
-The REST implementation must continue to discover
-next hops dynamically from the RA route, rather than
-depending on the specific addresses shown above.
+No changes to the completed OTBR REST or firewall infrastructure are required solely for the v0.1.6 candidate.
 
 ## Permissions
 
-The Home Assistant app operates in the host network
-namespace using `host_network`.
+The Home Assistant app operates in the host network namespace using `host_network`.
 
 It requires `NET_ADMIN` for active IPv6 route management.
 
-It does not require full privileged access or the
-Docker API.
+It does not require unrestricted privileged mode or Docker API access.
 
 ## Supported installations
 
-- Home Assistant OS: target platform, amd64 and aarch64
-- Home Assistant Supervised: potentially compatible,
-  but not qualified
-- Home Assistant Container/Core: Home Assistant apps
-  are not available in those installation types
+- **Home Assistant OS:** Target platform, `amd64` and `aarch64`.
+- **Home Assistant Supervised:** Potentially compatible, but not independently qualified.
+- **Home Assistant Container/Core:** Home Assistant apps are not available in these installation types.
 
-The hardened v0.1.5 candidate requires independent
-qualification before production use.
+Version 0.1.6 requires controlled HAOS acceptance before production use.
 
 ## Operational inspection
 
+Run these commands on the HAOS host, not on the OTBR Raspberry Pis.
+
 Show Route Guard-owned routes:
 
-```sh
+```bash
 ip -6 route show proto 197
 ```
 
-Inspect the selected route to a Matter device:
+Inspect the selected route to a specific Matter device, replacing the address with the actual device IPv6 address:
 
-```sh
+```bash
 ip -6 route get <device-ipv6-address>
 ```
 
 Inspect IPv6 neighbor state:
 
-```sh
+```bash
 ip -6 neigh show dev enp6s18
 ```
 
 Inspect RA-learned routes:
 
-```sh
+```bash
 ip -6 route show proto ra
 ```
 
-During dry-run qualification, Route Guard must not
-add or remove protocol-197 routes.
+During v0.1.6 dry-run acceptance, the new application must not add or remove protocol-197 routes.
 
-Existing production-owned routes must be accounted
-for before the controlled cutover.
+Existing production-owned routes must be accounted for before a controlled cutover.
 
-## Qualification and rollback
+## v0.1.6 qualification
 
-The required qualification sequence is:
+### Completed Debian lab qualification
 
-1. Python unit and regression tests on the Debian lab VM.
-2. Isolated real-kernel namespace tests.
-3. Interrupted-replacement and SIGKILL recovery tests.
-4. Three- and four-next-hop route tests.
-5. GitHub pull-request lint, test, and build validation.
-6. Verification of both architecture images.
-7. Controlled HAOS dry-run testing.
-8. Explicit approval before active routing.
-9. Controlled failover and recovery acceptance.
-10. Verification of the v0.1.4 rollback path.
+| Qualification | Result |
+| --- | --- |
+| Python unit tests | 42/42 passed |
+| Existing isolated kernel tests | 17/17 passed |
+| Stage 5 single-hop kernel checks | 10/10 passed |
+| Kernel checks total | 27/27 passed |
+| Test namespace cleanup | Completed |
 
-The detailed procedure is in the repository root:
+Stage 5 exercised:
 
-`QUALIFICATION.md`
+- Metric-105 RA multipath discovery.
+- Journal-owned protocol-197 override handling.
+- Metric-100 single-next-hop discovery.
+- Multipath-to-single-hop transitions.
+- Missing advertised next-hop handling.
+- No invented replacement routes.
+- Ownership journal cleanup.
+- Recovery and restored multipath monitoring.
 
-Production v0.1.4 remains the known-good baseline
-until v0.1.5 completes acceptance.
+The existing kernel suite covers earlier route ownership, interruption, and reconciliation behavior.
 
-Do not run the isolated namespace tests on HAOS
-or the OTBR Raspberry Pi hosts.
+These results establish Debian lab qualification only.
+
+### Remaining acceptance
+
+Before v0.1.6 is considered production-qualified:
+
+1. Confirm that the app manifest advertises version `0.1.6`.
+2. Confirm successful GitHub Actions validation.
+3. Verify published images for both supported architectures.
+4. Preserve v0.1.5 configuration and persistent journal for rollback.
+5. Record the current RA and protocol-197 routes.
+6. Start controlled HAOS acceptance in dry-run mode.
+7. Verify correct monitoring of multiple and single advertised next hops.
+8. Verify REST health observations and degraded-state logging.
+9. Confirm no unintended kernel route mutations in dry-run mode.
+10. Obtain explicit approval before active-mode acceptance.
+11. Validate controlled failover, recovery, journal reconciliation, and shutdown cleanup.
+12. Confirm Matter connectivity and the existing Home Assistant OTBR integrations.
+
+The full staged qualification and rollback procedure is maintained in the repository root `QUALIFICATION.md`.
+
+Do not run isolated kernel namespace tests on HAOS or the production OTBR Raspberry Pi hosts.
+
+## Rollback
+
+If v0.1.6 fails controlled acceptance:
+
+1. Stop v0.1.6.
+2. Inspect the persistent journal and protocol-197 route state.
+3. Verify cleanup of routes the application owns.
+4. Preserve ambiguous or unresolved state for investigation.
+5. Do not blindly delete protocol-197 routes.
+6. Restore the preserved v0.1.5 application and configuration.
+7. Reconcile journal state using the established recovery procedure if needed.
+8. Start only one Route Guard instance.
+9. Verify the RA-learned OMR route, Matter connectivity, and both IPv4 Home Assistant OTBR integrations.
+
+Do not treat GitHub publication or Debian lab qualification as HAOS production acceptance.
 
 ## Background
 
-- OpenThread route lifetime discussion:
-  https://github.com/openthread/openthread/issues/13656
-- OpenThread border routing active-check behavior:
+- [OpenThread route lifetime discussion](https://github.com/openthread/openthread/issues/13656)
+- OpenThread border routing active-check configuration:
   `OPENTHREAD_CONFIG_BORDER_ROUTING_ROUTER_ACTIVE_CHECK_TIMEOUT`
 
 ## Source and license
 
-Thread Route Guard is based on the original MIT-licensed
-project by Stephan Kohls.
+Thread Route Guard is based on the original MIT-licensed project by Stephan Kohls.
 
-This hardened fork is experimental and is not an
-official upstream release.
+This hardened fork is experimental and is not an official upstream release.
 
-See the repository LICENSE file.
+See the repository `LICENSE` file.

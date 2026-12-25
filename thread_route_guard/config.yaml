@@ -1,5 +1,5 @@
 name: Thread Route Guard (Hardened Test)
-version: "0.1.5"
+version: "0.1.6"
 slug: thread_route_guard_hardened
 description: >-
   Routes around dead Thread border routers that Home Assistant OS keeps in its
